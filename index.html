@@ -2551,6 +2551,7 @@ function parseCostUPS(rows) {
   const perKgKeys=[];
   let section=null;
   let specialCols=[]; // [{idx, key, zoneNum}] for cols beyond 10
+  let lastSpecialCols=[]; // nhớ cột riêng gần nhất để dùng lại cho khối 21kg+ nếu header bị thiếu
   for (let i=0;i<rows.length;i++) {
     const row=rows[i], c0=String(row[0]||'').trim(), c0l=c0.toLowerCase();
     // Section detection — must run BEFORE the skip guard below
@@ -2579,6 +2580,8 @@ function parseCostUPS(rows) {
         specialCols.push({idx:j, key, zoneNum, raw:h});
         if (zoneNum!==null && !zoneNumMap[zoneNum]) zoneNumMap[zoneNum]=key;
       }
+      if (specialCols.length) lastSpecialCols = specialCols.slice();
+      else if (lastSpecialCols.length) { specialCols = lastSpecialCols.slice(); console.log('[UPS PARSE] KG header row',i,'không có tên cột riêng → dùng lại cột riêng của header trước'); }
       continue;
     }
     if (c0===''||c0l.startsWith('💰')) continue;
@@ -2587,6 +2590,7 @@ function parseCostUPS(rows) {
     const wt = rangeMatch ? parseFloat(rangeMatch[2]) : parseFloat(c0.replace(/[^0-9.]/g,''));
     if (rangeMatch && parseFloat(rangeMatch[1]) >= 21) perKgKeys.push(wt);
     if (isNaN(wt)||wt<=0) continue;
+    if (!specialCols.length && lastSpecialCols.length && wt>=21) specialCols = lastSpecialCols.slice();
     // cols 1-10 = Zone 01-10
     // If section still null at first data row, default to 'doc'
     if (section===null) section='doc';
@@ -2924,9 +2928,21 @@ function getUPSRate(weight, zoneNum, docTable, nonDocTable, specialDoc, specialN
     }
   }
 
+  // 1b) Nước CÓ cột riêng nhưng cột đó không có giá >=21kg → cảnh báo rõ (trước đây lặng lẽ rơi về cột Zone 03)
+  let _hasOwnCol = false, _ownKey = null;
+  if (countryName && spTable) {
+    const _vs = new Set([...countryVariants(countryName), countryName.toLowerCase().replace(/\s*\([^)]*\)/g,'').trim()]);
+    for (const [k, v] of Object.entries(spTable)) {
+      if ([..._vs].some(x => x === k || k.split(',').some(part => part.trim() === x.trim()))) { _hasOwnCol = true; _ownKey = k; break; }
+    }
+  }
+  if (_hasOwnCol && weight >= 21) {
+    console.warn('[UPS RATE] "'+countryName+'" có cột riêng "'+_ownKey+'" nhưng KHÔNG có giá cho '+weight+'kg (các mốc trong sheet: '+Object.keys(spTable[_ownKey]).join(',')+') → đang rơi về cột Zone '+zoneNum+'. Kiểm tra lại dòng 21kg+ của cột này trong Google Sheet.');
+  }
+
   // 2) Zone có entry trong zoneNumMap (kể cả zone <= 10) hoặc zone > 10 → lookup special col
   const zoneSpecialKey = zoneNumMap && zoneNumMap[zoneNum] ? zoneNumMap[zoneNum] : null;
-  if ((zoneNum > 10 || zoneSpecialKey) && spTable) {
+  if ((zoneNum > 10 || zoneSpecialKey) && spTable && !_hasOwnCol) {
     const hasSpecialDocSection = Object.keys(specialDoc).length > 0;
     if (currentType === 'document' && !hasSpecialDocSection) return 0;
     const candidates = [
