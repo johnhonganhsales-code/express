@@ -2776,7 +2776,9 @@ function parseOtherCharges(rows) {
       // Bỏ qua row nếu cả hai đều = 0
       if (perKgExport <= 0 && perKgImport <= 0) continue;
       if (!demand[carrier]) demand[carrier] = [];
-      demand[carrier].push({ isoList, perKgExport, perKgImport, validFrom, validTo });
+      // fedex_demand_ip → 'ip' (Priority), fedex_demand_ie → 'ie' (Economy), còn lại = '' (áp dụng cho cả hai)
+      const service = /_ip$/.test(condL) ? 'ip' : (/_ie$/.test(condL) ? 'ie' : '');
+      demand[carrier].push({ isoList, perKgExport, perKgImport, validFrom, validTo, service });
       continue; // không push vào charges[]
     }
 
@@ -2819,7 +2821,7 @@ function isDemandValid(entry, today) {
 // isImport=true → dùng per_kg_import (col K), false → dùng per_kg_export (col J)
 // Ưu tiên: match ISO trước → fallback isoList rỗng (all-countries, dùng cho DHL)
 // Chỉ trả về entry còn hiệu lực theo valid_from / valid_to
-function getDemandPerKg(carrier, countryISO, isImport) {
+function getDemandPerKg(carrier, countryISO, isImport, service) {
   const entries = demandRates[carrier];
   if (!entries || !entries.length) return 0;
   // Normalize ISO: CNN→CN, CN-S→CN, etc.
@@ -2828,17 +2830,19 @@ function getDemandPerKg(carrier, countryISO, isImport) {
   const pickRate = (e) => isImport
     ? (e.perKgImport || 0)
     : (e.perKgExport || e.perKg || 0);
+  // Dòng _ip/_ie chỉ áp dụng cho đúng dịch vụ; dòng không đánh dấu áp dụng cho cả hai
+  const svcOk = (e) => !service || !e.service || e.service === service;
   // 1) Tìm match ISO cụ thể trước (chỉ lấy entry còn hiệu lực)
   if (iso) {
     for (const e of entries) {
-      if (e.isoList.length > 0 && e.isoList.includes(iso) && isDemandValid(e, today)) {
+      if (e.isoList.length > 0 && e.isoList.includes(iso) && isDemandValid(e, today) && svcOk(e)) {
         return pickRate(e);
       }
     }
   }
   // 2) Fallback: entry không có ISO = áp dụng tất cả (DHL), vẫn cần check ngày
   for (const e of entries) {
-    if (e.isoList.length === 0 && isDemandValid(e, today)) return pickRate(e);
+    if (e.isoList.length === 0 && isDemandValid(e, today) && svcOk(e)) return pickRate(e);
   }
   return 0;
 }
@@ -3611,8 +3615,8 @@ function calculate() {
   // demandWithFuel = demandAmt × (1 + fuel%)
   // (VAT tính trong renderCarrier trên subtotal bao gồm demand)
   // isImport → dùng per_kg_import (col K), export → per_kg_export (col J)
-  function calcDemand(carrier, fuel) {
-    const perKg = getDemandPerKg(carrier, countryISO, isImport);
+  function calcDemand(carrier, fuel, service) {
+    const perKg = getDemandPerKg(carrier, countryISO, isImport, service);
     if (!perKg) return { amt: 0, perKg: 0 };
     // Dùng weight đúng theo từng hãng cho demand
     const rw = (carrier === 'FedEx') ? roundedWeightFedEx
@@ -3717,7 +3721,7 @@ function calculate() {
   const fipBase = (window._fedexIPNCC === 'MDL' && fipHasMDL) ? fipBaseMDL : fipBaseVT; // 'VT' hoặc 'MDL'
 
   const fipFuel  = fipBase * fuelFedEx / 100;
-  const { amt: fipDemand, perKg: fipDemandPerKg } = calcDemand('FedEx', fuelFedEx);
+  const { amt: fipDemand, perKg: fipDemandPerKg } = calcDemand('FedEx', fuelFedEx, 'ip');
   const fipOC    = getOtherCharges('FedEx', roundedWeightFedEx, dims, country, effectiveType, useFedExFreight, wt);
   document.getElementById('fedex-ip-name').textContent    = fipLabel;
   document.getElementById('fedex-ip-service').textContent = fipService;
@@ -3755,7 +3759,7 @@ function calculate() {
   const fieBase = (window._fedexIENCC === 'MDL' && fieHasMDL) ? fieBaseMDL : fieBaseVT; // 'VT' hoặc 'MDL'
 
   const fieFuel  = fieBase * fuelFedEx / 100;
-  const { amt: fieDemand, perKg: fieDemandPerKg } = calcDemand('FedEx', fuelFedEx);
+  const { amt: fieDemand, perKg: fieDemandPerKg } = calcDemand('FedEx', fuelFedEx, 'ie');
   const fieOC    = getOtherCharges('FedEx', roundedWeightFedEx, dims, country, effectiveType, useFedExFreight, wt);
   document.getElementById('fedex-ie-name').textContent    = fieLabel;
   document.getElementById('fedex-ie-service').textContent = fieService;
