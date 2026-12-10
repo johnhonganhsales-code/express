@@ -3876,9 +3876,9 @@ function calculate() {
 // ============================================================
 // CACHE (version-based – không dùng TTL nữa)
 // ============================================================
-const CACHE_KEY     = 'multicarrier_cache_v30'; // v30: add FedEx MDL dual-provider support
-const CACHE_VER_KEY_OLD = 'multicarrier_version_v29';
-const CACHE_VER_KEY = 'multicarrier_version_v30';
+const CACHE_KEY     = 'multicarrier_cache_v31'; // v31: sửa num() đọc số VN (184.461) → bỏ cache cũ đã parse sai
+const CACHE_VER_KEY_OLD = 'multicarrier_version_v30';
+const CACHE_VER_KEY = 'multicarrier_version_v31';
 
 function serializeForCache(p) {
   return JSON.parse(JSON.stringify(p, (key, value) =>
