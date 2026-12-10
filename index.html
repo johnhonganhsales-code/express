@@ -1998,7 +1998,17 @@ let demandRates = {};
 // ============================================================
 // HELPERS
 // ============================================================
-function num(v) { return parseFloat(String(v||'').replace(/[^0-9.]/g,'')) || 0; }
+function num(v) {
+  // Đọc số từ sheet, chịu được cả định dạng VN ("184.461", "1.057.500", "211,5") lẫn US ("184,461").
+  // Trước đây "184.461" bị hiểu là 184,461 (số thập phân) → giá bị mất 3 số cuối.
+  if (typeof v === 'number') return isFinite(v) ? v : 0;
+  let s = String(v == null ? '' : v).trim().replace(/[^\d.,]/g, '');
+  if (!s) return 0;
+  if (/^[1-9]\d{0,2}(\.\d{3})+(,\d+)?$/.test(s)) s = s.replace(/\./g, '').replace(',', '.');   // 1.057.500 | 184.461 | 1.234,5
+  else if (/^[1-9]\d{0,2}(,\d{3})+(\.\d+)?$/.test(s)) s = s.replace(/,/g, '');                // 1,057,500 | 184,461
+  else s = s.replace(/,/g, '.');                                                                // 211,5 → 211.5
+  return parseFloat(s) || 0;
+}
 function fmt(n) { return Math.round(n).toLocaleString('vi-VN') + ' ₫'; }
 
 function toggleCard(id) {
