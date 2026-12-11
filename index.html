@@ -3011,7 +3011,7 @@ function getFedExRate(weight, zoneLetter, ratesObj, perKgKeys) {
 // ============================================================
 // RENDER ONE CARRIER
 // ============================================================
-function renderCarrier(id, base, fuel, fuelPct, demand, demandPct, vat, vatPct, meta, otherCharges=[], billableWeight=0) {
+function renderCarrier(id, base, fuel, fuelPct, demand, demandPct, vat, vatPct, meta, otherCharges=[], billableWeight=0, ocFuelPct=fuelPct) {
   const card = document.getElementById('card-' + id);
   if (base<=0) {
     if (card) card.style.display = 'none';
@@ -3032,7 +3032,7 @@ function renderCarrier(id, base, fuel, fuelPct, demand, demandPct, vat, vatPct, 
     if ((ch.condition === 'fedex_oda_b' || ch.condition === 'fedex_oda_c') && ch.perKgExport > 0 && billableWeight > 0) {
       base_flat = Math.max(ch.flat, ch.perKgExport * billableWeight);
     }
-    const total = base_flat * (1 + fuelPct/100) * (1 + vatPct/100);
+    const total = base_flat * (1 + ocFuelPct/100) * (1 + vatPct/100);  // phụ phí khác: fuel theo ocFuelPct (UPS MDL vẫn giữ fuel đầy đủ)
     otherTotal += total;
     // Nếu phụ phí được nhân theo số kiện, hiển thị thêm "× N kiện"
     const displayName = (ch._pieceCount > 1) ? `${ch.name} × ${ch._pieceCount} kiện` : ch.name;
@@ -3422,7 +3422,26 @@ function getOtherCharges(carrier, weight, dims, country, type, isFreight=false, 
 // FEDEX NCC DROPDOWN – Viettel / MDL
 // ============================================================
 // ── UPS NCC Dropdown (Viettel / MDL) ────────────────────────────────────────
-function calcUPSTotal(base, fuelUPS, demand, ocList, vatPct) {
+// UPS xuất – NCC MDL: giảm 50% Fuel Surcharge và 50% Demand Surcharge
+const UPS_MDL_FSC_DISCOUNT    = 0.5;
+const UPS_MDL_DEMAND_DISCOUNT = 0.5;
+// demand gốc = perKg × kg × (1 + fuel%) → tính lại với perKg giảm 50% và fuel% giảm 50%
+function upsMdlAdjust(fuelPct, demandAmt, demandPerKg) {
+  const fuelEff = fuelPct * (1 - UPS_MDL_FSC_DISCOUNT);
+  const demandEff = demandAmt > 0
+    ? (demandAmt / (1 + fuelPct/100)) * (1 - UPS_MDL_DEMAND_DISCOUNT) * (1 + fuelEff/100)
+    : 0;
+  return { fuelPct: fuelEff, demand: demandEff, perKg: demandPerKg * (1 - UPS_MDL_DEMAND_DISCOUNT) };
+}
+function markUPSMdlDiscount(id) {
+  const f = document.getElementById(id+'-fuel-lbl');
+  if (f) f.textContent += ' · MDL giảm 50%';
+  const d = document.getElementById(id+'-demand-lbl');
+  const row = document.getElementById(id+'-demand-row');
+  if (d && row && row.style.display !== 'none') d.textContent += ' · MDL giảm 50%';
+}
+function calcUPSTotal(base, fuelUPS, demand, ocList, vatPct, isMDL) {
+  if (isMDL) { const a = upsMdlAdjust(fuelUPS, demand, 0); fuelUPS = a.fuelPct; demand = a.demand; }
   const fuel = base * fuelUPS / 100;
   const oc   = (ocList||[]).reduce((s,c)=>s+(c.amt||0),0);
   const sub  = base + fuel + demand + oc;
@@ -3446,7 +3465,7 @@ function renderUPSNCCDropdown(cardId, baseVT, baseMDL, hasMDL, fuelUPS, vatPct, 
   const labelMDL = mdlEntry?.val || 'MDL';
 
   const totalVT  = calcUPSTotal(baseVT,  fuelUPS, demand, ocList, vatPct);
-  const totalMDL = calcUPSTotal(baseMDL, fuelUPS, demand, ocList, vatPct);
+  const totalMDL = calcUPSTotal(baseMDL, fuelUPS, demand, ocList, vatPct, true);
   const isEqual  = totalVT === totalMDL;
   const cheapestKey   = totalVT < totalMDL ? 'VT' : 'MDL';
   const cheapestLabel = cheapestKey === 'VT' ? labelVT : labelMDL;
@@ -3463,20 +3482,7 @@ function renderUPSNCCDropdown(cardId, baseVT, baseMDL, hasMDL, fuelUPS, vatPct, 
   wrap.innerHTML = `
     <span class="fedex-ncc-label">NCC</span>
     <select class="fedex-ncc-select"
-      onchange="(function(sel){
-        window['${stateKey}']=sel.value;
-        document.getElementById('${cardId}-total').textContent=
-          (sel.value==='MDL'?${totalMDL}:${totalVT}).toLocaleString('vi-VN')+' ₫';
-        document.getElementById('${cardId}-grand').textContent=
-          (sel.value==='MDL'?${totalMDL}:${totalVT}).toLocaleString('vi-VN')+' ₫';
-        const baseShow=sel.value==='MDL'?${Math.round(baseMDL)}:${Math.round(baseVT)};
-        document.getElementById('${cardId}-base').textContent=baseShow.toLocaleString('vi-VN')+' ₫';
-        const fuelShow=Math.round(baseShow*${fuelUPS}/100);
-        document.getElementById('${cardId}-fuel').textContent=fuelShow.toLocaleString('vi-VN')+' ₫';
-        const pRow=document.getElementById('${cardId}-provider-row');
-        const pEl=document.getElementById('${cardId}-provider');
-        if(pEl&&pRow){pEl.textContent=sel.value==='MDL'?'${labelMDL}':'${labelVT}';pRow.style.display='flex';}
-      })(this)">
+      onchange="window['${stateKey}']=this.value; calculate();">
       <option value="VT"  ${current==='VT' ?'selected':''}>${labelVT} — ${Math.round(baseVT).toLocaleString('vi-VN')} ₫</option>
       <option value="MDL" ${current==='MDL'?'selected':''}>${labelMDL} — ${Math.round(baseMDL).toLocaleString('vi-VN')} ₫</option>
     </select>
@@ -3827,11 +3833,14 @@ function calculate() {
     ? getUPSRate(roundedWeightUPS, usSaverZone, upsSaverMDLDoc, upsSaverMDLNonDoc, upsSaverMDLSpecialDoc, upsSaverMDLSpecialNonDoc, country, upsSaverMDLZoneNumMap, upsSaverMDLPerKgKeys)
     : 0;
   const usHasMDL = usBaseMDL > 0;
-  const usSaverKey = '_ups_ups_saver_NCC'; window[usSaverKey] = usHasMDL ? (window[usSaverKey] && window[usSaverKey] !== 'VT_AUTO' ? window[usSaverKey] : (usBaseMDL <= usBase ? 'MDL' : 'VT')) : 'VT';
+  const usSaverKey = '_ups_ups_saver_NCC'; window[usSaverKey] = usHasMDL ? (window[usSaverKey] && window[usSaverKey] !== 'VT_AUTO' ? window[usSaverKey] : (calcUPSTotal(usBaseMDL, fuelUPS, usDemand, [], vatPct, true) <= calcUPSTotal(usBase, fuelUPS, usDemand, [], vatPct, false) ? 'MDL' : 'VT')) : 'VT';
   // usHasMDL reset handled above
   const usBaseShow = (window[usSaverKey] === 'MDL' && usHasMDL) ? usBaseMDL : usBase;
-  renderCarrier('ups-saver',usBaseShow,usBaseShow*fuelUPS/100,fuelUPS,usDemand,usDemandPerKg,0,vatPct,
-    {zone:`UPS Zone ${upsZoneLabel(usSaverZone, isImport?upsSaverImpZoneNumMap:upsSaverZoneNumMap, country)}`,weight:upsWeightLabel,type:typeLabel},usOC,roundedWeightUPS);
+  const usIsMDL = window[usSaverKey] === 'MDL' && usHasMDL;
+  const usAdj = usIsMDL ? upsMdlAdjust(fuelUPS, usDemand, usDemandPerKg) : { fuelPct: fuelUPS, demand: usDemand, perKg: usDemandPerKg };
+  renderCarrier('ups-saver',usBaseShow,usBaseShow*usAdj.fuelPct/100,usAdj.fuelPct,usAdj.demand,usAdj.perKg,0,vatPct,
+    {zone:`UPS Zone ${upsZoneLabel(usSaverZone, isImport?upsSaverImpZoneNumMap:upsSaverZoneNumMap, country)}`,weight:upsWeightLabel,type:typeLabel},usOC,roundedWeightUPS,fuelUPS);
+  if (usIsMDL) markUPSMdlDiscount('ups-saver');
   renderUPSNCCDropdown('ups-saver', usBase, usBaseMDL, usHasMDL, fuelUPS, vatPct, usDemand, usOC, roundedWeightUPS,
     usSaverZone, upsSaverMDLDoc, upsSaverMDLPerKgKeys, upsSaverDoc, upsSaverPerKgKeys, upsWeightLabel, typeLabel);
 
@@ -3856,11 +3865,14 @@ function calculate() {
     ? getUPSRate(roundedWeightUPS, ueZone, upsExpMDLDoc, upsExpMDLNonDoc, upsExpMDLSpecialDoc, upsExpMDLSpecialNonDoc, country, upsExpMDLZoneNumMap, upsExpMDLPerKgKeys)
     : 0;
   const ueHasMDL = ueBaseMDL > 0;
-  const ueExpKey = '_ups_ups_exp_NCC'; window[ueExpKey] = ueHasMDL ? (window[ueExpKey] && window[ueExpKey] !== 'VT_AUTO' ? window[ueExpKey] : (ueBaseMDL <= ueBase ? 'MDL' : 'VT')) : 'VT';
+  const ueExpKey = '_ups_ups_exp_NCC'; window[ueExpKey] = ueHasMDL ? (window[ueExpKey] && window[ueExpKey] !== 'VT_AUTO' ? window[ueExpKey] : (calcUPSTotal(ueBaseMDL, fuelUPS, ueDemand, [], vatPct, true) <= calcUPSTotal(ueBase, fuelUPS, ueDemand, [], vatPct, false) ? 'MDL' : 'VT')) : 'VT';
   // ueHasMDL reset handled above
   const ueBaseShow = (window[ueExpKey] === 'MDL' && ueHasMDL) ? ueBaseMDL : ueBase;
-  renderCarrier('ups-exp',ueBaseShow,ueBaseShow*fuelUPS/100,fuelUPS,ueDemand,ueDemandPerKg,0,vatPct,
-    {zone:`UPS Zone ${upsZoneLabel(ueZone, isImport?upsExpImpZoneNumMap:upsExpZoneNumMap, country)}`,weight:upsWeightLabel,type:typeLabel},ueOC,roundedWeightUPS);
+  const ueIsMDL = window[ueExpKey] === 'MDL' && ueHasMDL;
+  const ueAdj = ueIsMDL ? upsMdlAdjust(fuelUPS, ueDemand, ueDemandPerKg) : { fuelPct: fuelUPS, demand: ueDemand, perKg: ueDemandPerKg };
+  renderCarrier('ups-exp',ueBaseShow,ueBaseShow*ueAdj.fuelPct/100,ueAdj.fuelPct,ueAdj.demand,ueAdj.perKg,0,vatPct,
+    {zone:`UPS Zone ${upsZoneLabel(ueZone, isImport?upsExpImpZoneNumMap:upsExpZoneNumMap, country)}`,weight:upsWeightLabel,type:typeLabel},ueOC,roundedWeightUPS,fuelUPS);
+  if (ueIsMDL) markUPSMdlDiscount('ups-exp');
   renderUPSNCCDropdown('ups-exp', ueBase, ueBaseMDL, ueHasMDL, fuelUPS, vatPct, ueDemand, ueOC, roundedWeightUPS,
     ueZone, upsExpMDLDoc, upsExpMDLPerKgKeys, upsExpDoc, upsExpPerKgKeys, upsWeightLabel, typeLabel);
 
