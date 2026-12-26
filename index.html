@@ -1648,7 +1648,7 @@ function getProfitVND(cost) {
         </div>
         <div class="expand-btn">+</div>
       </div>
-      <div class="carrier-detail">
+      <div class="carrier-detail" id="dhl-detail">
         <div class="detail-row provider-row" id="dhl-provider-row" style="display:none"><span>Nhà cung cấp</span><span id="dhl-provider">—</span></div>
         <div class="detail-row"><span>Cước cơ bản</span><span id="dhl-base">—</span></div>
         <div class="detail-row"><span id="dhl-fuel-lbl">Fuel Surcharge</span><span id="dhl-fuel">—</span></div>
@@ -1954,7 +1954,8 @@ const GIDS = {
 let countryData   = {};
 let countryAliases = {}; // normalized-name -> canonical
 let dhlDocRates   = {}, dhlNonDocRates = {}, dhlMultRates = {};
-let dhlTracDocRates = {};   // DHL Tracimex (Cost_DHL_TRACIMEX): giá Document hàng xuất
+let dhlTracDocRates = {}, dhlTracNonDocRates = {}, dhlTracMultRates = {};   // DHL Tracimex (Cost_DHL_TRACIMEX)
+let dhlProviderPick = null;   // 'QT' | 'Tracimex' — bên rẻ hơn (chỉ hàng xuất, khi có đủ 2 bảng giá)
 let dhlImpDocRates = {}, dhlImpNonDocRates = {}, dhlImpMultRates = {};
 // DHL SIN rates: keyed by col index (1-16), with special cols 3=BN, 5=PK
 let dhlsinDocRates = {}, dhlsinNonDocRates = {}, dhlsinMultRates = {};
@@ -2865,24 +2866,25 @@ function getDemandPerKg(carrier, countryISO, isImport, service) {
 // ============================================================
 // RATE LOOKUPS
 // ============================================================
-function getDHLRate(weight, zone) {
+function getDHLRate(weight, zone, tables) {
+  const T = tables || { doc: dhlDocRates, nonDoc: dhlNonDocRates, mult: dhlMultRates };
   const zIdx=zone-1;
   const lookup=(table)=>{
     const keys=Object.keys(table).map(Number).sort((a,b)=>a-b);
     const k=keys.find(k=>k>=weight)||keys[keys.length-1];
     return (table[k]||[])[zIdx]||0;
   };
-  if (currentType==='document') return lookup(Object.keys(dhlTracDocRates).length ? dhlTracDocRates : dhlDocRates);  // Document xuất → Tracimex (nếu có bảng giá), không thì QT
-  if (weight<=30) return lookup(dhlNonDocRates);
+  if (currentType==='document') return lookup(T.doc);
+  if (weight<=30) return lookup(T.nonDoc);
   let mult=0;
-  for (const [key,vals] of Object.entries(dhlMultRates)) {
+  for (const [key,vals] of Object.entries(T.mult)) {
     const parts=key.replace('–','-').split('-');
     if (parts.length>=2) {
       const lo=parseFloat(parts[0]),hi=parseFloat(parts[1]);
       if (weight>lo&&weight<=hi){mult=(vals||[])[zIdx]||0;break;}
     }
   }
-  if (!mult){const lk=Object.keys(dhlMultRates).pop();if(lk)mult=(dhlMultRates[lk]||[])[zIdx]||0;}
+  if (!mult){const lk=Object.keys(T.mult).pop();if(lk)mult=(T.mult[lk]||[])[zIdx]||0;}
   return mult*weight;
 }
 
@@ -3138,6 +3140,7 @@ function renderCarrier(id, base, fuel, fuelPct, demand, demandPct, vat, vatPct, 
       }
     }
     if (id === 'dhl-sin' && DHLSIN_PROVIDER_LABEL[DHLSIN_SOURCE]) providerVal = DHLSIN_PROVIDER_LABEL[DHLSIN_SOURCE];
+    if (id === 'dhl' && dhlProviderPick) providerVal = dhlProviderPick;   // bên rẻ hơn giữa QT và Tracimex
     if (providerVal) {
       providerEl.textContent = providerVal;
       providerRowEl.style.display = 'flex';
@@ -3500,6 +3503,40 @@ function renderUPSNCCDropdown(cardId, baseVT, baseMDL, hasMDL, fuelUPS, vatPct, 
   if (pEl && pRow) { pEl.textContent = current==='MDL' ? labelMDL : labelVT; pRow.style.display='flex'; }
 }
 
+// DHL (hàng xuất): dropdown NCC giữa QT và Tracimex — giống UPS/FedEx
+function renderDHLNCCDropdown(cardId, baseQT, baseTrac, hasBoth) {
+  const detailEl = document.getElementById(cardId + '-detail');
+  if (!detailEl) return;
+  const old = detailEl.querySelector('.ncc-dropdown-wrap');
+  if (old) old.remove();
+  if (!hasBoth) return;
+
+  const isEqual = baseQT === baseTrac;
+  const cheapestKey = baseTrac < baseQT ? 'TRAC' : 'QT';
+  const badge = isEqual ? '⭐ Bằng nhau, ưu tiên QT'
+                        : `⭐ ${cheapestKey === 'TRAC' ? 'Tracimex' : 'QT'} rẻ hơn`;
+  const stateKey = '_dhl_NCC';
+  const current  = (window[stateKey] === 'QT' || window[stateKey] === 'TRAC') ? window[stateKey] : cheapestKey;
+  const fmtV = (n) => Math.round(n).toLocaleString('vi-VN');
+
+  const wrap = document.createElement('div');
+  wrap.className = 'ncc-dropdown-wrap fedex-ncc-wrap';
+  wrap.innerHTML = `
+    <span class="fedex-ncc-label">NCC</span>
+    <select class="fedex-ncc-select"
+      onchange="window['${stateKey}']=this.value; calculate();">
+      <option value="QT"   ${current==='QT'  ?'selected':''}>QT — ${fmtV(baseQT)} ₫</option>
+      <option value="TRAC" ${current==='TRAC'?'selected':''}>Tracimex — ${fmtV(baseTrac)} ₫</option>
+    </select>
+    <span class="fedex-ncc-cheapest">${badge}</span>`;
+  const provRow = detailEl.querySelector('.provider-row');
+  if (provRow) provRow.after(wrap); else detailEl.prepend(wrap);
+
+  const pEl  = document.getElementById(cardId + '-provider');
+  const pRow = document.getElementById(cardId + '-provider-row');
+  if (pEl && pRow) { pEl.textContent = current === 'TRAC' ? 'Tracimex' : 'QT'; pRow.style.display = 'flex'; }
+}
+
 function calcFedExTotal(base, fuelFedEx, demand, ocList, vatPct) {
   const fuel    = base * fuelFedEx / 100;
   const subtotal = base + fuel + demand;
@@ -3656,14 +3693,33 @@ function calculate() {
 
   // DHL — xuất dùng getDHLRate, nhập dùng getDHLImpRate (nếu có bảng giá)
   const dhlHasImpData = Object.keys(dhlImpDocRates).length > 0 || Object.keys(dhlImpNonDocRates).length > 0;
-  const dhlBase = zones.dhl
+  let dhlBase = zones.dhl
     ? (isImport && dhlHasImpData ? getDHLImpRate(roundedWeightDHL, zones.dhl) : (!isImport ? getDHLRate(roundedWeightDHL, zones.dhl) : 0))
     : 0;
+  // Hàng xuất: so sánh QT (Cost_DHL_QT) với Tracimex (Cost_DHL_TRACIMEX), cả Document & Non-Document
+  // Mặc định hiện bên rẻ hơn; người dùng có thể đổi trong dropdown NCC (window._dhl_NCC = 'QT' | 'TRAC')
+  dhlProviderPick = null;
+  let dhlQtBase = 0, dhlTracBase = 0, dhlHasBoth = false;
+  if (!isImport && zones.dhl) {
+    const tracTables = { doc: dhlTracDocRates, nonDoc: dhlTracNonDocRates, mult: dhlTracMultRates };
+    const tracHas = Object.keys(dhlTracDocRates).length > 0 || Object.keys(dhlTracNonDocRates).length > 0;
+    dhlQtBase   = dhlBase;
+    dhlTracBase = tracHas ? getDHLRate(roundedWeightDHL, zones.dhl, tracTables) : 0;
+    dhlHasBoth  = dhlQtBase > 0 && dhlTracBase > 0;
+    const cheapest = dhlTracBase < dhlQtBase ? 'TRAC' : 'QT';   // bằng nhau → ưu tiên QT
+    const chosen = dhlHasBoth
+      ? ((window._dhl_NCC === 'QT' || window._dhl_NCC === 'TRAC') ? window._dhl_NCC : cheapest)
+      : (dhlTracBase > 0 && dhlQtBase <= 0 ? 'TRAC' : 'QT');
+    if (chosen === 'TRAC') { dhlBase = dhlTracBase; dhlProviderPick = 'Tracimex'; }
+    else { dhlBase = dhlQtBase; dhlProviderPick = dhlHasBoth ? 'QT' : null; }
+    console.log('[DHL] QT=' + dhlQtBase + ' | Tracimex=' + dhlTracBase + ' → ' + chosen);
+  }
   const dhlFuel=dhlBase*fuelDHL/100;
   const { amt: dhlDemand, perKg: dhlDemandPerKg } = calcDemand('DHL', fuelDHL);
   const dhlOC=getOtherCharges('DHL',roundedWeightDHL,dims,country,effectiveType,false,wt);
   renderCarrier('dhl',dhlBase,dhlFuel,fuelDHL,dhlDemand,dhlDemandPerKg,0,vatPct,
     {zone:`DHL Vùng ${zones.dhl||'N/A'}`,weight:`${roundedWeightDHL} kg`,type:typeLabel},dhlOC,roundedWeightDHL);
+  renderDHLNCCDropdown('dhl', dhlQtBase, dhlTracBase, dhlHasBoth);
 
   // DHL SIN — chỉ hiện khi hàng xuất (chưa có bảng giá nhập riêng)
   // Zone DHL SIN lấy từ cột DHL SIN trong tab Countries (với TNL: số 1–14)
@@ -3947,7 +4003,9 @@ async function fetchVersion() {
 // APPLY DATA
 // ============================================================
 function applyData(setting, cd, dhl, upsSav, upsExp, fedexIP, fedexIE, oc, upsFreightExp, demandData, dhlsin, upsSavImp, upsExpImp, upsFreightImp, fedexIPImp, fedexIEImp, dhlImp, fedexIPMDL, fedexIEMDL, fedexIPImpMDL, fedexIEImpMDL, upsSavMDL, upsExpMDL, dhlTrac) {
-  dhlTracDocRates = (dhlTrac && dhlTrac.doc) ? dhlTrac.doc : {};
+  dhlTracDocRates    = (dhlTrac && dhlTrac.doc)    ? dhlTrac.doc    : {};
+  dhlTracNonDocRates = (dhlTrac && dhlTrac.nonDoc) ? dhlTrac.nonDoc : {};
+  dhlTracMultRates   = (dhlTrac && dhlTrac.mult)   ? dhlTrac.mult   : {};
   if (Array.isArray(oc)) OTHER_CHARGES = oc;
   if (demandData && typeof demandData === 'object') demandRates = demandData;
   if (setting.providers && typeof setting.providers === 'object') providerMap = setting.providers;
