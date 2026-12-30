@@ -3680,7 +3680,9 @@ function calculate() {
     const rw = (carrier === 'FedEx') ? roundedWeightFedEx
              : (carrier === 'UPS')   ? roundedWeightUPS
              : roundedWeightDHL;
-    const amt = perKg * rw * (1 + fuel / 100);
+    // FedEx demand: tối thiểu 6.400đ/lô (biểu phí hiệu lực 28/12/2026)
+    const demandBase = (carrier === 'FedEx') ? Math.max(perKg * rw, 6400) : perKg * rw;
+    const amt = demandBase * (1 + fuel / 100);
     return { amt, perKg };
   }
 
