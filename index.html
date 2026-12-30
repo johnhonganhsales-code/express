@@ -3040,6 +3040,46 @@ function getFedExRate(weight, zoneLetter, ratesObj, perKgKeys, isFreight=false) 
 // ============================================================
 // RENDER ONE CARRIER
 // ============================================================
+
+// Cảnh báo gần chạm ngưỡng phụ phí quá khổ/quá tải (Tien yêu cầu 30/12/2026):
+// chu vi còn cách ngưỡng <=10cm, cạnh còn cách <=2cm, cân thực còn cách <=1kg
+// mà chưa bị tính phí thì hiện dòng Warning trong thẻ hãng.
+function nearThresholdWarnings(carrier) {
+  const pieces = window._piecesKg || [];
+  const out = [];
+  const T = {
+    'DHL':     { girth: [], longest: [[100,'phí quá khổ DHL']], mid: [[80,'phí quá khổ DHL']], weight: [[25,'phí quá cân DHL'],[70,'phí quá cân DHL']] },
+    'DHL SIN': { girth: [], longest: [[98,'phí quá khổ DHL SIN']], mid: [[78,'phí quá khổ DHL SIN']], weight: [[24,'phí quá tải DHL SIN'],[70,'phí quá cân DHL SIN']] },
+    'UPS':     { girth: [[300,'phí LPS (Large Package)'],[400,'phí quá khổ chu vi >400cm']], longest: [[122,'phí xử lý kiện đặc biệt UPS']], mid: [[76,'phí xử lý kiện đặc biệt UPS']], weight: [[25,'phí xử lý kiện nặng UPS'],[70,'phí quá cân UPS']] },
+    'FedEx':   { girth: [[266,'phí quá khổ FedEx'],[330,'phí Oversize FedEx'],[419,'phí kiện không hợp lệ FedEx']], longest: [[121,'phí quá khổ FedEx'],[243,'phí Oversize FedEx'],[274,'phí kiện không hợp lệ FedEx']], mid: [[76,'phí quá khổ FedEx']], weight: [[25,'phí quá cân FedEx'],[50,'phí Oversize FedEx']] },
+  }[carrier];
+  if (!T) return out;
+  pieces.forEach((pc, i) => {
+    const dims = [pc.lCm||0, pc.wCm||0, pc.hCm||0].sort((a,b)=>a-b);
+    const mid = dims[1], longest = dims[2];
+    const girth = dims[0]*2 + dims[1]*2 + dims[2];
+    const tag = pieces.length > 1 ? `Kiện ${i+1}: ` : '';
+    T.girth.forEach(([th,label]) => { if (girth > th-10 && girth <= th) out.push(`${tag}Warning: Cân nhắc ${label} — chu vi ${Math.round(girth)}cm, ngưỡng ${th}cm`); });
+    T.longest.forEach(([th,label]) => { if (longest > th-2 && longest <= th) out.push(`${tag}Warning: Cân nhắc ${label} — cạnh dài nhất ${longest}cm, ngưỡng ${th}cm`); });
+    T.mid.forEach(([th,label]) => { if (mid > th-2 && mid <= th) out.push(`${tag}Warning: Cân nhắc ${label} — cạnh thứ hai ${mid}cm, ngưỡng ${th}cm`); });
+    T.weight.forEach(([th,label]) => { if (pc.wKg > th-1 && pc.wKg <= th) out.push(`${tag}Warning: Cân nhắc ${label} — cân thực ${pc.wKg}kg, ngưỡng ${th}kg`); });
+  });
+  return [...new Set(out)];
+}
+const CARD_CARRIER = { 'dhl':'DHL', 'dhl-sin':'DHL SIN', 'fedex-ip':'FedEx', 'fedex-ie':'FedEx', 'ups-saver':'UPS', 'ups-exp':'UPS' };
+function renderThresholdWarnings(id) {
+  const detail = document.getElementById(id + '-detail') || document.querySelector('#card-' + id + ' .carrier-detail');
+  if (!detail) return;
+  detail.querySelectorAll('.threshold-warning').forEach(el => el.remove());
+  nearThresholdWarnings(CARD_CARRIER[id]).forEach(txt => {
+    const div = document.createElement('div');
+    div.className = 'threshold-warning';
+    div.style.cssText = 'color:#b45309;background:#fef3c7;border:1px solid #f59e0b;border-radius:6px;padding:4px 8px;margin-top:4px;font-size:12px;font-weight:600';
+    div.textContent = '⚠️ ' + txt;
+    detail.appendChild(div);
+  });
+}
+
 function renderCarrier(id, base, fuel, fuelPct, demand, demandPct, vat, vatPct, meta, otherCharges=[], billableWeight=0, ocFuelPct=fuelPct) {
   const card = document.getElementById('card-' + id);
   if (base<=0) {
@@ -3199,6 +3239,8 @@ function renderCarrier(id, base, fuel, fuelPct, demand, demandPct, vat, vatPct, 
       ocContainer.innerHTML = '';
     }
   }
+
+  if (typeof renderThresholdWarnings === 'function') renderThresholdWarnings(id);
 
   if (meta) {
     document.getElementById(id+'-zone-tag').textContent=meta.zone||'';
