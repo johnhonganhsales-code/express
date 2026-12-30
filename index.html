@@ -2551,6 +2551,17 @@ function countryVariants(name) {
   }
   // Lane riêng UPS ghi "Korea" cho Korea South (hàng nhập)
   if (nl.includes('korea south')) variants.add('korea');
+  // Tên nước kèm mã trong ngoặc: "USA (US)" -> xét cả "usa" và alias của nó
+  // (alias trên Sheet là usa -> usa, united states -> usa) để khớp lane "United States"
+  const stripped = nl.replace(/\s*\([^)]*\)/g, '').trim();
+  if (stripped && stripped !== nl) {
+    variants.add(stripped);
+    const sc = countryAliases[stripped] || stripped;
+    variants.add(sc);
+    for (const [k, v] of Object.entries(countryAliases)) {
+      if (v === sc) variants.add(k);
+    }
+  }
   return [...variants];
 }
 
@@ -2636,8 +2647,8 @@ function parseCostUPS(rows) {
 //                 2nd KG header = Non-Document (has prices)
 // ============================================================
 function parseCostFedEx(rows) {
-  const doc={}, nonDoc={};
-  const perKgKeys=[];
+  const doc={}, nonDoc={}, freight={};
+  const perKgKeys=[], freightPerKgKeys=[];
   let headerCount=0;
   let zoneOrder=[];
   for (let i=0;i<rows.length;i++) {
@@ -2657,7 +2668,11 @@ function parseCostFedEx(rows) {
     // Detect range rows like "21 – 44 kg", "21.0 - 44.0" etc → use upper bound as key
     const rangeMatch = c0.match(/([\d.]+)\s*[-–]\s*([\d.]+)/);
     const wt = rangeMatch ? parseFloat(rangeMatch[2]) : parseFloat(c0.replace(/[^0-9.]/g,''));
-    if (rangeMatch && parseFloat(rangeMatch[1]) >= 21) perKgKeys.push(wt);
+    if (rangeMatch && parseFloat(rangeMatch[1]) >= 21) {
+      // Khối freight ở cuối bảng có cùng mốc 99/299/499/999 với package:
+      // phải tách riêng, không để ghi đè giá mỗi kg của package
+      if (headerCount >= 3) freightPerKgKeys.push(wt); else perKgKeys.push(wt);
+    }
     if (isNaN(wt)||wt<=0) continue;
     const vals=row.slice(1).map(v=>num(v));
     if (!vals.some(v=>v>0)) continue;
@@ -2668,10 +2683,11 @@ function parseCostFedEx(rows) {
     }
     if (Object.keys(entry).length>0) {
       if (headerCount===1) doc[wt]=entry;
+      else if (headerCount>=3) freight[wt]=entry;
       else nonDoc[wt]=entry;
     }
   }
-  return {doc, nonDoc, perKgKeys};
+  return {doc, nonDoc, freight, perKgKeys, freightPerKgKeys};
 }
 
 // ============================================================
@@ -2843,7 +2859,9 @@ function getDemandPerKg(carrier, countryISO, isImport, service) {
   const entries = demandRates[carrier];
   if (!entries || !entries.length) return 0;
   // Normalize ISO: CNN→CN, CN-S→CN, etc.
-  const iso = (countryISO === 'CNN' || countryISO === 'CN-S' || /^CN[-_][A-Z0-9]+$/.test(countryISO||'')) ? 'CN' : (countryISO||'');
+  const iso = (countryISO === 'CNN' || countryISO === 'CN-S' || /^CN[-_][A-Z0-9]+$/.test(countryISO||'')) ? 'CN'
+    : ['EN','SF','WL','NB'].includes(countryISO) ? 'GB' // England/Scotland/Wales/Northern Ireland
+    : (countryISO||'');
   const today = new Date();
   const pickRate = (e) => isImport
     ? (e.perKgImport || 0)
@@ -2998,11 +3016,14 @@ function getUPSRate(weight, zoneNum, docTable, nonDocTable, specialDoc, specialN
   return applyWeight(unitPrice, k);
 }
 
-function getFedExRate(weight, zoneLetter, ratesObj, perKgKeys) {
+function getFedExRate(weight, zoneLetter, ratesObj, perKgKeys, isFreight=false) {
   if (!zoneLetter) return 0;
   let table;
   if (ratesObj && ratesObj.doc !== undefined) {
-    table = currentType === 'document' ? ratesObj.doc : ratesObj.nonDoc;
+    table = currentType === 'document' ? ratesObj.doc
+      : (isFreight && ratesObj.freight && Object.keys(ratesObj.freight).length > 0) ? ratesObj.freight
+      : ratesObj.nonDoc;
+    if (isFreight && ratesObj.freightPerKgKeys) perKgKeys = ratesObj.freightPerKgKeys;
   } else {
     table = ratesObj;
   }
@@ -3781,18 +3802,18 @@ function calculate() {
     : `${roundedWeightFedEx} kg`;
 
   // ── FedEx IP / IPF ──────────────────────────────────────────
-  const fipZone  = useFedExFreight ? (zones.fedexIPF || zones.fedexIP) : zones.fedexIP;
+  const fipZone  = useFedExFreight ? zones.fedexIPF : zones.fedexIP; // không có zone IPF = không phục vụ freight, không mượn zone IP
   const fipLabel = useFedExFreight ? 'FedEx International Priority Freight' : 'FedEx International Priority';
   const fipService = useFedExFreight ? `IPF · ${countryShort}` : `IP Package · ${countryShort}`;
 
   // Viettel
   const fipRatesVT  = isImport ? fedexIPImpRates    : fedexIPRates;
   const fipPerKgVT  = isImport ? fedexIPImpPerKgKeys : fedexIPPerKgKeys;
-  const fipBaseVT   = fipZone ? getFedExRate(fedexBillableWeight, fipZone, fipRatesVT, fipPerKgVT) : 0;
+  const fipBaseVT   = fipZone ? getFedExRate(fedexBillableWeight, fipZone, fipRatesVT, fipPerKgVT, useFedExFreight) : 0;
   // MDL
   const fipRatesMDL = isImport ? fedexIPImpMDLRates    : fedexIPMDLRates;
   const fipPerKgMDL = isImport ? fedexIPImpMDLPerKgKeys : fedexIPMDLPerKgKeys;
-  const fipBaseMDL  = fipZone && Object.keys(fipRatesMDL).length > 0 ? getFedExRate(fedexBillableWeight, fipZone, fipRatesMDL, fipPerKgMDL) : 0;
+  const fipBaseMDL  = fipZone && Object.keys(fipRatesMDL).length > 0 ? getFedExRate(fedexBillableWeight, fipZone, fipRatesMDL, fipPerKgMDL, useFedExFreight) : 0;
 
   const fipHasMDL   = fipBaseMDL > 0;
   // Mặc định chọn NCC có giá thấp hơn
@@ -3822,18 +3843,18 @@ function calculate() {
   })();
 
   // ── FedEx IE / IEF ──────────────────────────────────────────
-  const fieZone  = useFedExFreight ? (zones.fedexIEF || zones.fedexIE) : zones.fedexIE;
+  const fieZone  = useFedExFreight ? zones.fedexIEF : zones.fedexIE; // không có zone IEF = không phục vụ freight, không mượn zone IE
   const fieLabel = useFedExFreight ? 'FedEx International Economy Freight' : 'FedEx International Economy';
   const fieService = useFedExFreight ? `IEF · ${countryShort}` : `IE Package · ${countryShort}`;
 
   // Viettel
   const fieRatesVT  = isImport ? fedexIEImpRates    : fedexIERates;
   const fiePerKgVT  = isImport ? fedexIEImpPerKgKeys : fedexIEPerKgKeys;
-  const fieBaseVT   = fieZone ? getFedExRate(fedexBillableWeight, fieZone, fieRatesVT, fiePerKgVT) : 0;
+  const fieBaseVT   = fieZone ? getFedExRate(fedexBillableWeight, fieZone, fieRatesVT, fiePerKgVT, useFedExFreight) : 0;
   // MDL
   const fieRatesMDL = isImport ? fedexIEImpMDLRates    : fedexIEMDLRates;
   const fiePerKgMDL = isImport ? fedexIEImpMDLPerKgKeys : fedexIEMDLPerKgKeys;
-  const fieBaseMDL  = fieZone && Object.keys(fieRatesMDL).length > 0 ? getFedExRate(fedexBillableWeight, fieZone, fieRatesMDL, fiePerKgMDL) : 0;
+  const fieBaseMDL  = fieZone && Object.keys(fieRatesMDL).length > 0 ? getFedExRate(fedexBillableWeight, fieZone, fieRatesMDL, fiePerKgMDL, useFedExFreight) : 0;
 
   const fieHasMDL   = fieBaseMDL > 0;
   const fieDefaultNCC = (!fieHasMDL || fieBaseVT < fieBaseMDL) ? 'VT' : 'MDL';
@@ -3865,8 +3886,8 @@ function calculate() {
 
   // Zone cols: Export dùng upsSaver/upsExp/upsFreight, Import dùng upsSaverImp/upsExpImp/upsFreightImp
   // Countries có col riêng cho import: col6=UPS Saver Import, col7=UPS Exp Import, col8=UPS Freight Import
-  const impFreightZone    = zones.upsFreightImp || zones.upsSaverImp; // fallback
-  const expFreightZone    = zones.upsFreight    || zones.upsSaver;
+  const impFreightZone    = zones.upsFreightImp; // không có zone freight = không phục vụ freight, không mượn zone Saver
+  const expFreightZone    = zones.upsFreight;
 
   // UPS Saver (hoặc Freight khi >70kg)
   const usSaverZone = isImport
@@ -3955,9 +3976,9 @@ function calculate() {
 // ============================================================
 // CACHE (version-based – không dùng TTL nữa)
 // ============================================================
-const CACHE_KEY     = 'multicarrier_cache_v33'; // v33: thêm bảng giá DHL Tracimex, đổi tên tab Cost_DHL_QT / Cost_DHLSIN_VA
-const CACHE_VER_KEY_OLD = 'multicarrier_version_v32';
-const CACHE_VER_KEY = 'multicarrier_version_v33';
+const CACHE_KEY     = 'multicarrier_cache_v34'; // v34: tách giá freight FedEx khỏi package, sửa lane USA
+const CACHE_VER_KEY_OLD = 'multicarrier_version_v33';
+const CACHE_VER_KEY = 'multicarrier_version_v34';
 
 function serializeForCache(p) {
   return JSON.parse(JSON.stringify(p, (key, value) =>
