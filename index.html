@@ -2549,6 +2549,8 @@ function countryVariants(name) {
   for (const [k, v] of Object.entries(countryAliases)) {
     if (v === canonical) variants.add(k);
   }
+  // Lane riêng UPS ghi "Korea" cho Korea South (hàng nhập)
+  if (nl.includes('korea south')) variants.add('korea');
   return [...variants];
 }
 
@@ -2961,9 +2963,11 @@ function getUPSRate(weight, zoneNum, docTable, nonDocTable, specialDoc, specialN
     console.warn('[UPS RATE] "'+countryName+'" có cột riêng "'+_ownKey+'" nhưng KHÔNG có giá cho '+weight+'kg (các mốc trong sheet: '+Object.keys(spTable[_ownKey]).join(',')+') → đang rơi về cột Zone '+zoneNum+'. Kiểm tra lại dòng 21kg+ của cột này trong Google Sheet.');
   }
 
-  // 2) Zone có entry trong zoneNumMap (kể cả zone <= 10) hoặc zone > 10 → lookup special col
+  // 2) Chỉ zone > 10 (vd Zone 11 hàng nhập, không có cột Zone chung) mới lookup special col theo zone.
+  // Zone 1-10: nước không có cột lane riêng phải dùng cột Zone chung ở bước 3,
+  // không được ăn lane của nước khác cùng zone (vd China Mainland Zone 3 ăn lane Taiwan).
   const zoneSpecialKey = zoneNumMap && zoneNumMap[zoneNum] ? zoneNumMap[zoneNum] : null;
-  if ((zoneNum > 10 || zoneSpecialKey) && spTable && !_hasOwnCol) {
+  if (zoneNum > 10 && spTable && !_hasOwnCol) {
     const hasSpecialDocSection = Object.keys(specialDoc).length > 0;
     if (currentType === 'document' && !hasSpecialDocSection) return 0;
     const candidates = [
