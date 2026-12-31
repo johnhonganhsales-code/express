@@ -1910,11 +1910,9 @@ function getProfitVND(cost) {
 // ============================================================
 const PROXY = 'https://script.google.com/macros/s/AKfycbxdhRfqIi--qboVNnCL9HlNJEKPJH4gOAxzGBpaX0vVZJq3Ho6gG5cql0lOcTwBXjOBzw/exec';
 const GITHUB_RAW = 'https://raw.githubusercontent.com/johnhonganhsales-code/honganh-rates/main';
-// ── DHL SIN: nguồn bảng giá ─────────────────────────────────
-// 'TNL'    = dùng sheet Cost_DHLSIN_TNL (đang áp dụng)
-// 'VIETAN' = dùng sheet Cost_DHLSIN của Việt An (TẠM NGƯNG tính giá – đổi về 'VIETAN' để bật lại)
-const DHLSIN_SOURCE = 'TNL';
-const DHLSIN_PROVIDER_LABEL = { TNL: 'TNL' };   // nhãn "Nhà cung cấp" hiển thị trên thẻ DHL SIN
+// ── DHL SIN: hai nhà cung cấp TNL (Cost_DHLSIN_TNL) và Việt An (Cost_DHLSIN_VA)
+// Tính cả hai, mặc định hiện bên rẻ hơn + dropdown NCC như DHL QT/Tracimex
+const DHLSIN_SOURCE = 'BOTH';
 const GIDS = {
   Setting:          618066130,
   Countries:        1582348584,
@@ -1958,7 +1956,9 @@ let dhlTracDocRates = {}, dhlTracNonDocRates = {}, dhlTracMultRates = {};   // D
 let dhlProviderPick = null;   // 'QT' | 'Tracimex' — bên rẻ hơn (chỉ hàng xuất, khi có đủ 2 bảng giá)
 let dhlImpDocRates = {}, dhlImpNonDocRates = {}, dhlImpMultRates = {};
 // DHL SIN rates: keyed by col index (1-16), with special cols 3=BN, 5=PK
-let dhlsinDocRates = {}, dhlsinNonDocRates = {}, dhlsinMultRates = {};
+let dhlsinDocRates = {}, dhlsinNonDocRates = {}, dhlsinMultRates = {};   // TNL
+let dhlsinVaDocRates = {}, dhlsinVaNonDocRates = {}, dhlsinVaMultRates = {};   // Việt An
+let dhlsinProviderPick = null;   // 'TNL' | 'Việt An' — bên rẻ hơn
 let dhlsinTnlZones = {};   // TNL: ISO -> Zone (1..14), đọc từ sheet Zone_DHLSIN_TNL
 function tnlIso(iso) { iso = String(iso||'').toUpperCase(); return (iso==='CNN' || iso==='CN-S' || /^CN[-_][A-Z0-9]+$/.test(iso)) ? 'CN' : iso; }
 function dhlsinZoneFor(d) {   // trả zone DHL SIN theo nguồn giá đang dùng
@@ -2101,17 +2101,9 @@ function updateZone() {
     const d = countryData[c];
     let parts = [];
     if (d.dhl)     parts.push(`DHL: Vùng ${d.dhl}`);
-    if (DHLSIN_SOURCE === 'TNL') {
-      const tz = dhlsinZoneFor(d);
-      if (tz) parts.push(`DHL SIN: Zone ${tz}`);
-    } else if (d.dhlsin || d.iso==='PK') {
-      const sinLabel = d.iso==='BN' ? 'BN (đặc biệt)'
-        : d.iso==='PK' ? 'PK (đặc biệt)'
-        : d.iso==='MY' ? 'Zone 1 (MY)'
-        : (d.dhlsin==='EU1'||d.dhlsin==='EU2') ? d.dhlsin
-        : `Zone ${d.dhlsin}`;
-      parts.push(`DHL SIN: ${sinLabel}`);
-    };
+    if (d.dhlsinTNL || d.dhlsinVA) {
+      parts.push(`DHL SIN: TNL Zone ${d.dhlsinTNL || '—'} / Việt An Zone ${d.dhlsinVA || '—'}`);
+    }
     if (d.fedexIP) parts.push(`FedEx: Zone ${d.fedexIP}`);
     const upsZoneNum = (currentDirection === 'import' && d.upsSaverImp) ? d.upsSaverImp : d.upsSaver;
     if (upsZoneNum) {
@@ -2246,6 +2238,8 @@ function parseCountries(rows) {
   let dataStart = 3;
   let dhlsinColIdx = -1; // -1 = chưa tìm thấy
   let tnlColIdx = -1;    // cột "Zone DHLSIN_TNL" (cột R)
+  let dhlTranColIdx = -1;   // cột "Zone DHL Tran" (cuối tab, từ 2027)
+  let dhlImportColIdx = -1; // cột "Zone DHL Import" (cuối tab, từ 2027)
   let hotlineDHLIdx = -1, hotlineFedExIdx = -1, hotlineUPSIdx = -1;
 
   // Quét toàn bộ rows đầu để tìm header, col DHL SIN và cols hotline
@@ -2267,6 +2261,16 @@ function parseCountries(rows) {
         v === 'zone sin' || v === 'sin zone'
       ));
       if (idx > 0) { dhlsinColIdx = idx; console.log('[Countries] DHL SIN col at index', idx, '| header:', rowStr[idx]); }
+    }
+    // Detect cột zone DHL theo nhà cung cấp/hướng (2027: QT xuất 12 zone ở cột C,
+    // Tran xuất và QT nhập giữ thang zone riêng ở hai cột cuối tab)
+    if (dhlTranColIdx < 0) {
+      const idx = rowStr.findIndex(v => v.includes('zone dhl tran'));
+      if (idx > 0) { dhlTranColIdx = idx; console.log('[Countries] Zone DHL Tran col at index', idx); }
+    }
+    if (dhlImportColIdx < 0) {
+      const idx = rowStr.findIndex(v => v.includes('zone dhl import'));
+      if (idx > 0) { dhlImportColIdx = idx; console.log('[Countries] Zone DHL Import col at index', idx); }
     }
     // Detect cột hotline DHL
     if (hotlineDHLIdx < 0) {
@@ -2290,10 +2294,7 @@ function parseCountries(rows) {
   // 6=UPS Saver Import,7=UPS Exp Import,8=UPS Freight Import,
   // 9=FedEx IP,10=FedEx IE,11=FedEx IPF,12=FedEx IEF → DHL SIN = 13
   // Nguồn giá TNL: zone đọc từ cột "Zone DHLSIN_TNL" (mặc định cột R = index 17)
-  if (DHLSIN_SOURCE === 'TNL') {
-    if (tnlColIdx < 0) { tnlColIdx = 17; console.log('[Countries] TNL col defaulting to 17 (R)'); }
-    dhlsinColIdx = tnlColIdx;
-  }
+  if (tnlColIdx < 0) { tnlColIdx = 17; console.log('[Countries] TNL col defaulting to 17 (R)'); }
   if (dhlsinColIdx < 0) {
     dhlsinColIdx = 13;
     console.log('[Countries] DHL SIN col defaulting to 13');
@@ -2327,23 +2328,33 @@ function parseCountries(rows) {
     const hotlineDHL   = hotlineDHLIdx   >= 0 ? String(row[hotlineDHLIdx]  ||'').trim() : '';
     const hotlineFedEx = hotlineFedExIdx >= 0 ? String(row[hotlineFedExIdx]||'').trim() : '';
     const hotlineUPS   = hotlineUPSIdx   >= 0 ? String(row[hotlineUPSIdx]  ||'').trim() : '';
-    // col DHL SIN = dhlsinColIdx (tự detect từ header, hoặc default 13)
-    const dhlsinRaw  = String(row[dhlsinColIdx]||'').trim().toUpperCase();
-    const dhlsinZone = (() => {
-      if (!dhlsinRaw || dhlsinRaw==='0' || dhlsinRaw==='N/A') return null;
-      // Kiểm tra các giá trị đặc biệt TRƯỚC parseInt để tránh "8B" → 8, "EU1" → NaN v.v.
-      if (dhlsinRaw==='8A' || dhlsinRaw==='8B') return dhlsinRaw; // 8A/8B (phải check trước parseInt!)
-      if (dhlsinRaw==='EU1' || dhlsinRaw==='EU2') return dhlsinRaw; // EU zones
-      if (dhlsinRaw==='BN') return 'BN';                      // Brunei special col
-      if (dhlsinRaw==='MY') return 'MY';                      // Malaysia = Zone1 col
-      const n = parseInt(dhlsinRaw);
-      if (!isNaN(n) && n>=1) return n;                        // zone số thuần (1-12)
-      return null;
-    })();
+    // Zone DHL SIN: cột Việt An (dhlsinColIdx, mặc định 13) và cột TNL (tnlColIdx, mặc định 17)
+    const parseSinZone = (raw) => {
+      const v = String(raw||'').trim().toUpperCase();
+      if (!v || v==='0' || v==='N/A') return null;
+      if (v==='8A' || v==='8B') return v;
+      if (v==='EU1' || v==='EU2') return v;
+      if (v==='BN') return 'BN';
+      if (v==='MY') return 'MY';
+      const n = parseInt(v);
+      return (!isNaN(n) && n>=1) ? n : null;
+    };
+    const dhlsinVaZone  = parseSinZone(row[dhlsinColIdx]);
+    const dhlsinTnlZone = parseSinZone(row[tnlColIdx]);
+    const dhlsinZone    = dhlsinTnlZone;   // tương thích code cũ
+    // Zone DHL: cột C là QT xuất (1–12 từ 2027); Tran/Import đọc cột riêng,
+    // thiếu cột hoặc ô trống thì fallback về zone cột C
+    const dhlZone = (!isNaN(dhl) && dhl>=1 && dhl<=12) ? dhl : null;
+    const dhlTranRaw   = dhlTranColIdx   >= 0 ? parseInt(row[dhlTranColIdx])   : NaN;
+    const dhlImportRaw = dhlImportColIdx >= 0 ? parseInt(row[dhlImportColIdx]) : NaN;
+    const dhlTranZone   = (!isNaN(dhlTranRaw)   && dhlTranRaw>=1   && dhlTranRaw<=12)   ? dhlTranRaw   : dhlZone;
+    const dhlImportZone = (!isNaN(dhlImportRaw) && dhlImportRaw>=1 && dhlImportRaw<=12) ? dhlImportRaw : dhlZone;
     // ISO của quốc gia dùng để tra cột đặc biệt BN/PK
     result[name] = {
       iso,
-      dhl:          (!isNaN(dhl)          && dhl>=1 && dhl<=10) ? dhl          : null,
+      dhl:          dhlZone,
+      dhlTran:      dhlTranZone,
+      dhlImport:    dhlImportZone,
       upsSaver:     (!isNaN(upsSav)       && upsSav>=1)        ? upsSav       : null,
       upsExp:       (!isNaN(upsExp)       && upsExp>=1)        ? upsExp       : null,
       upsFreight:   (!isNaN(upsFreight)   && upsFreight>=1)    ? upsFreight   : null,
@@ -2355,6 +2366,8 @@ function parseCountries(rows) {
       fedexIPF: (fedexIPF && fedexIPF!='0') ? fedexIPF : null,
       fedexIEF: (fedexIEF && fedexIEF!='0') ? fedexIEF : null,
       dhlsin:   dhlsinZone,
+      dhlsinVA: dhlsinVaZone,
+      dhlsinTNL: dhlsinTnlZone,
       hotlineDHL:   hotlineDHL   || null,
       hotlineFedEx: hotlineFedEx || null,
       hotlineUPS:   hotlineUPS   || null,
@@ -2369,21 +2382,34 @@ function parseCountries(rows) {
 function parseCostDHL(rows) {
   const doc={}, nonDoc={}, mult={};
   let section=null, effectiveDate='';
+  // Sheet hai khối (Cost_DHL_QT / Cost_DHL_TRACIMEX): khối trái là giá cũ,
+  // khối phải là giá 2027 — phát hiện qua header 'KG (kg)' lần hai trong một hàng.
+  // Sheet một khối (Cost_DHL_Imp) không có header lần hai → đọc từ cột A như cũ.
+  let blockStart=0;
+  for (let i=0;i<rows.length && blockStart===0;i++) {
+    const kgCols=[];
+    (rows[i]||[]).forEach((v,idx)=>{
+      const s=String(v||'').trim().toLowerCase();
+      if (s==='kg (kg)'||s==='kg') kgCols.push(idx);
+    });
+    if (kgCols.length>=2) blockStart=kgCols[1];
+  }
   for (let i=0;i<rows.length;i++) {
-    const row=rows[i], c0=String(row[0]||'').trim(), c0l=c0.toLowerCase();
-    if (c0l.includes('áp dụng')||c0l.includes('ap dung')) effectiveDate=c0;
-    if (c0l.includes('document')&&!c0l.includes('non')) { section='doc'; continue; }
-    if (c0l.includes('non')) { section='nondoc'; continue; }
-    if (c0===''||c0l==='kg'||c0l==='kg (kg)'||c0l.startsWith('bảng')||c0l.startsWith('bang')) continue;
-    if (/^\d+\.?\d*\s*[-–]\s*\d+/.test(c0)) {
-      const key=c0.replace('–','-').replace(/\s/g,'');
-      const vals=row.slice(1).map(v=>num(v));
-      if (vals.some(v=>v>0)) mult[key]=vals;
+    const row=rows[i]||[];
+    const key=String(row[blockStart]||'').trim(), keyl=key.toLowerCase();
+    if (keyl.includes('áp dụng')||keyl.includes('ap dung')) { effectiveDate=key; continue; }
+    if (keyl.includes('document')&&!keyl.includes('non')) { section='doc'; continue; }
+    if (keyl.includes('non')) { section='nondoc'; continue; }
+    if (key===''||keyl==='kg'||keyl==='kg (kg)'||keyl.startsWith('bảng')||keyl.startsWith('bang')) continue;
+    if (/^\d+\.?\d*\s*[-–]\s*\d+/.test(key)) {
+      const multKey=key.replace('–','-').replace(/\s/g,'');
+      const vals=row.slice(blockStart+1).map(v=>num(v));
+      if (vals.some(v=>v>0)) mult[multKey]=vals;
       continue;
     }
-    const wt=parseFloat(c0.replace(/[^0-9.]/g,''));
+    const wt=parseFloat(key.replace(/[^0-9.]/g,''));
     if (isNaN(wt)||wt<=0) continue;
-    const prices=row.slice(1).map(v=>num(v));
+    const prices=row.slice(blockStart+1).map(v=>num(v));
     if (!prices.some(v=>v>0)) continue;
     if (section==='doc') doc[wt]=prices;
     else if (section==='nondoc') nonDoc[wt]=prices;
@@ -2470,23 +2496,21 @@ function parseCostDHLSIN(rows) {
 // colMap: DHLSIN_ZONE_COL (global const)
 // Nếu iso là 'BN' → dùng col 3; iso là 'PK' → dùng col 5
 // Ngược lại dùng zone number -> col index
-function getDHLSINRate(weight, zone, countryISO) {
-  // Xác định column index
-  // ISO override: BN và PK luôn dùng cột đặc biệt (Countries có thể ghi 'BN'/'PK' hoặc null)
-  // MY được xử lý qua zone='MY' → DHLSIN_ZONE_COL['MY']=1
+function getDHLSINRate(weight, zone, countryISO, source, tables) {
+  // source: 'TNL' (Zone N = cột N 1..14) | 'VA' (Việt An, cột đặc biệt BN/PK/EU1/EU2)
+  source = source || 'TNL';
   let colIdx;
-  if (DHLSIN_SOURCE === 'TNL') colIdx = ({MY:1, BN:2, PK:4})[zone] || parseInt(zone) || null;   // TNL: Zone N = cột N (1..14); MY/BN/PK cũ quy về zone 1/2/4   // TNL: Zone N = cột N (1..14), không có cột đặc biệt
-  else if (countryISO === 'BN') colIdx = 3;       // Brunei: cột đặc biệt (array idx 2)
-  else if (countryISO === 'PK') colIdx = 5;  // Pakistan: cột đặc biệt (array idx 4)
+  if (source === 'TNL') colIdx = ({MY:1, BN:2, PK:4})[zone] || parseInt(zone) || null;
+  else if (countryISO === 'BN') colIdx = 3;
+  else if (countryISO === 'PK') colIdx = 5;
   else colIdx = DHLSIN_ZONE_COL[zone] ?? null;
 
   if (colIdx === null || colIdx === undefined) return 0;
 
-  // Chọn bảng giá theo type (doc chỉ có ≤2kg, nondoc có 0.5–30kg + multiplier)
   const isDoc = (currentType === 'document');
-  const docTable = dhlsinDocRates;
-  const nonDocTable = dhlsinNonDocRates;
-  const multTable = dhlsinMultRates;
+  const docTable = tables ? tables.doc : (source === 'VA' ? dhlsinVaDocRates : dhlsinDocRates);
+  const nonDocTable = tables ? tables.nonDoc : (source === 'VA' ? dhlsinVaNonDocRates : dhlsinNonDocRates);
+  const multTable = tables ? tables.mult : (source === 'VA' ? dhlsinVaMultRates : dhlsinMultRates);
 
   // Nếu document và weight <= 2kg → bảng doc
   // Mọi trường hợp còn lại (kể cả doc >2kg đã bị chuyển sang non-doc ở calculate()) → bảng nondoc
@@ -2822,7 +2846,7 @@ function parseOtherCharges(rows) {
       console.log(`[ODA/VSVX DEBUG] row ${i} condition="${row[5]}" full:`, JSON.stringify(row.slice(0,15)));
     }
     const perKgExportCheck = num(row[9]) || num(row[10]) || num(row[8]) || num(row[3]);
-    const isPerKgCondition = ['dhl_vsvx','dhlsin_vsvx','fedex_oda_a','fedex_oda_b','fedex_oda_c'].includes(String(row[5]||'').trim().toLowerCase());
+    const isPerKgCondition = ['dhl_vsvx','dhlsin_vsvx','dhl_highrisk','fedex_oda_a','fedex_oda_b','fedex_oda_c'].includes(String(row[5]||'').trim().toLowerCase());
     if (flat <= 0 && !(isPerKgCondition && perKgExportCheck > 0)) continue;
 
     let docTypeNorm = 'all';
@@ -3089,11 +3113,12 @@ function renderCarrier(id, base, fuel, fuelPct, demand, demandPct, vat, vatPct, 
   if (card) card.style.display = '';
 
   // Other charges: flat × (1 + FSC%) × (1 + VAT%)
-  // Riêng dhl_vsvx: tính max(flat, perKgExport × weight) trước khi nhân FSC/VAT
+  // Riêng dhl_vsvx và dhl_highrisk (Elevated Risk 2027): tính
+  // max(flat tối thiểu, perKgExport × weight) trước khi nhân FSC/VAT
   let otherTotal = 0;
   const ocDetail = otherCharges.map(ch => {
     let base_flat = ch.flat;
-    if ((ch.condition === 'dhl_vsvx' || ch.condition === 'dhlsin_vsvx') && ch.perKgExport > 0 && billableWeight > 0) {
+    if ((ch.condition === 'dhl_vsvx' || ch.condition === 'dhlsin_vsvx' || ch.condition === 'dhl_highrisk') && ch.perKgExport > 0 && billableWeight > 0) {
       base_flat = Math.max(ch.flat, ch.perKgExport * billableWeight);
     }
     // FedEx ODA Tier B & C: max(flat_minimum, perKgExport × weight) — Tier A chỉ flat
@@ -3204,7 +3229,7 @@ function renderCarrier(id, base, fuel, fuelPct, demand, demandPct, vat, vatPct, 
         if (match) providerVal = match.val;
       }
     }
-    if (id === 'dhl-sin' && DHLSIN_PROVIDER_LABEL[DHLSIN_SOURCE]) providerVal = DHLSIN_PROVIDER_LABEL[DHLSIN_SOURCE];
+    if (id === 'dhl-sin' && dhlsinProviderPick) providerVal = dhlsinProviderPick;   // bên rẻ hơn giữa TNL và Việt An
     if (id === 'dhl' && dhlProviderPick) providerVal = dhlProviderPick;   // bên rẻ hơn giữa QT và Tracimex
     if (providerVal) {
       providerEl.textContent = providerVal;
@@ -3324,7 +3349,7 @@ function evalCondition(cond, carrier, weight, dims, country, type, isoList=[], a
     case 'dhl_oversize':          return longest > 100 || mid > 80;
     case 'dhl_highrisk':          return isoMatch();   // ISO list comes from Sheet col H
     case 'dhl_restricted':        return isoMatch();
-    case 'ups_oversize1':         return longest > 121 || mid > 76;
+    case 'ups_oversize1':         return longest > 122 || mid > 76;
     case 'ups_oversize2':         return girth > 300 && girth <= 400;
     case 'ups_oversize3':         return girth > 400;
     case 'residential_us':        return isoMatch();   // e.g. US;CA in col H
@@ -3604,6 +3629,37 @@ function renderDHLNCCDropdown(cardId, baseQT, baseTrac, hasBoth) {
   if (pEl && pRow) { pEl.textContent = current === 'TRAC' ? 'Tracimex' : 'QT'; pRow.style.display = 'flex'; }
 }
 
+// DHL SIN (hàng xuất): dropdown NCC giữa TNL và Việt An — giống DHL QT/Tracimex
+function renderDHLSINNCCDropdown(cardId, baseTNL, baseVA, hasBoth) {
+  const detailEl = document.getElementById(cardId + '-detail');
+  if (!detailEl) return;
+  const old = detailEl.querySelector('.ncc-dropdown-wrap');
+  if (old) old.remove();
+  if (!hasBoth) return;
+  const isEqual = baseTNL === baseVA;
+  const cheapestKey = baseVA < baseTNL ? 'VA' : 'TNL';
+  const badge = isEqual ? '⭐ Bằng nhau, ưu tiên TNL'
+                        : `⭐ ${cheapestKey === 'VA' ? 'Việt An' : 'TNL'} rẻ hơn`;
+  const stateKey = '_dhlsin_NCC';
+  const current  = (window[stateKey] === 'TNL' || window[stateKey] === 'VA') ? window[stateKey] : cheapestKey;
+  const fmtV = (n) => Math.round(n).toLocaleString('vi-VN');
+  const wrap = document.createElement('div');
+  wrap.className = 'ncc-dropdown-wrap fedex-ncc-wrap';
+  wrap.innerHTML = `
+    <span class="fedex-ncc-label">NCC</span>
+    <select class="fedex-ncc-select"
+      onchange="window['${stateKey}']=this.value; calculate();">
+      <option value="TNL" ${current==='TNL'?'selected':''}>TNL — ${fmtV(baseTNL)} ₫</option>
+      <option value="VA"  ${current==='VA' ?'selected':''}>Việt An — ${fmtV(baseVA)} ₫</option>
+    </select>
+    <span class="fedex-ncc-cheapest">${badge}</span>`;
+  const provRow = detailEl.querySelector('.provider-row');
+  if (provRow) provRow.after(wrap); else detailEl.prepend(wrap);
+  const pEl  = document.getElementById(cardId + '-provider');
+  const pRow = document.getElementById(cardId + '-provider-row');
+  if (pEl && pRow) { pEl.textContent = current === 'VA' ? 'Việt An' : 'TNL'; pRow.style.display = 'flex'; }
+}
+
 function calcFedExTotal(base, fuelFedEx, demand, ocList, vatPct) {
   const fuel    = base * fuelFedEx / 100;
   const subtotal = base + fuel + demand;
@@ -3760,20 +3816,24 @@ function calculate() {
   document.getElementById('fedex-ip-service').textContent = `IP Package · ${countryShort}`;
   document.getElementById('fedex-ie-service').textContent = `IE Package · ${countryShort}`;
 
-  // DHL — xuất dùng getDHLRate, nhập dùng getDHLImpRate (nếu có bảng giá)
+  // DHL — zone theo nhà cung cấp/hướng: QT xuất zones.dhl (1–12),
+  // Tracimex xuất zones.dhlTran, QT nhập zones.dhlImport (fallback zones.dhl)
+  const dhlZoneQT   = zones.dhl || null;
+  const dhlZoneTran = zones.dhlTran || zones.dhl || null;
+  const dhlZoneImp  = zones.dhlImport || zones.dhl || null;
   const dhlHasImpData = Object.keys(dhlImpDocRates).length > 0 || Object.keys(dhlImpNonDocRates).length > 0;
-  let dhlBase = zones.dhl
-    ? (isImport && dhlHasImpData ? getDHLImpRate(roundedWeightDHL, zones.dhl) : (!isImport ? getDHLRate(roundedWeightDHL, zones.dhl) : 0))
-    : 0;
+  let dhlBase = isImport
+    ? (dhlZoneImp && dhlHasImpData ? getDHLImpRate(roundedWeightDHL, dhlZoneImp) : 0)
+    : (dhlZoneQT ? getDHLRate(roundedWeightDHL, dhlZoneQT) : 0);
   // Hàng xuất: so sánh QT (Cost_DHL_QT) với Tracimex (Cost_DHL_TRACIMEX), cả Document & Non-Document
   // Mặc định hiện bên rẻ hơn; người dùng có thể đổi trong dropdown NCC (window._dhl_NCC = 'QT' | 'TRAC')
   dhlProviderPick = null;
   let dhlQtBase = 0, dhlTracBase = 0, dhlHasBoth = false;
-  if (!isImport && zones.dhl) {
+  if (!isImport && (dhlZoneQT || dhlZoneTran)) {
     const tracTables = { doc: dhlTracDocRates, nonDoc: dhlTracNonDocRates, mult: dhlTracMultRates };
     const tracHas = Object.keys(dhlTracDocRates).length > 0 || Object.keys(dhlTracNonDocRates).length > 0;
     dhlQtBase   = dhlBase;
-    dhlTracBase = tracHas ? getDHLRate(roundedWeightDHL, zones.dhl, tracTables) : 0;
+    dhlTracBase = (tracHas && dhlZoneTran) ? getDHLRate(roundedWeightDHL, dhlZoneTran, tracTables) : 0;
     dhlHasBoth  = dhlQtBase > 0 && dhlTracBase > 0;
     const cheapest = dhlTracBase < dhlQtBase ? 'TRAC' : 'QT';   // bằng nhau → ưu tiên QT
     const chosen = dhlHasBoth
@@ -3783,22 +3843,35 @@ function calculate() {
     else { dhlBase = dhlQtBase; dhlProviderPick = dhlHasBoth ? 'QT' : null; }
     console.log('[DHL] QT=' + dhlQtBase + ' | Tracimex=' + dhlTracBase + ' → ' + chosen);
   }
+  if (isImport && dhlBase > 0) dhlProviderPick = 'QT'; // hàng nhập DHL chỉ có nhà cung cấp QT
+  const dhlZoneShown = isImport ? dhlZoneImp
+    : (dhlProviderPick === 'Tracimex' ? dhlZoneTran : dhlZoneQT);
   const dhlFuel=dhlBase*fuelDHL/100;
   const { amt: dhlDemand, perKg: dhlDemandPerKg } = calcDemand('DHL', fuelDHL);
   const dhlOC=getOtherCharges('DHL',roundedWeightDHL,dims,country,effectiveType,false,wt);
   renderCarrier('dhl',dhlBase,dhlFuel,fuelDHL,dhlDemand,dhlDemandPerKg,0,vatPct,
-    {zone:`DHL Vùng ${zones.dhl||'N/A'}`,weight:`${roundedWeightDHL} kg`,type:typeLabel},dhlOC,roundedWeightDHL);
+    {zone:`DHL Vùng ${dhlZoneShown||'N/A'}`,weight:`${roundedWeightDHL} kg`,type:typeLabel},dhlOC,roundedWeightDHL);
   renderDHLNCCDropdown('dhl', dhlQtBase, dhlTracBase, dhlHasBoth);
 
-  // DHL SIN — chỉ hiện khi hàng xuất (chưa có bảng giá nhập riêng)
-  // Zone DHL SIN lấy từ cột DHL SIN trong tab Countries (với TNL: số 1–14)
-  const dhlsinZone = zones.dhlsin;
-  const dhlsinEligible = !isImport && !!(dhlsinZone || (DHLSIN_SOURCE !== 'TNL' && countryISO === 'PK'));
-  const dhlsinBase = dhlsinEligible ? getDHLSINRate(roundedWeightDHL, dhlsinZone, countryISO) : 0;
+  // DHL SIN — chỉ hiện khi hàng xuất; tính cả TNL lẫn Việt An, mặc định hiện bên rẻ hơn
+  const dhlsinZoneTNL = zones.dhlsinTNL || zones.dhlsin;
+  const dhlsinZoneVA  = zones.dhlsinVA;
+  const dhlsinTnlBase = (!isImport && dhlsinZoneTNL) ? getDHLSINRate(roundedWeightDHL, dhlsinZoneTNL, countryISO, 'TNL') : 0;
+  const dhlsinVaBase  = (!isImport && (dhlsinZoneVA || countryISO === 'PK' || countryISO === 'BN'))
+    ? getDHLSINRate(roundedWeightDHL, dhlsinZoneVA, countryISO, 'VA') : 0;
+  const dhlsinHasBoth = dhlsinTnlBase > 0 && dhlsinVaBase > 0;
+  const dhlsinCheapest = dhlsinVaBase < dhlsinTnlBase ? 'VA' : 'TNL';   // bằng nhau → ưu tiên TNL
+  const dhlsinChosen = dhlsinHasBoth
+    ? ((window._dhlsin_NCC === 'TNL' || window._dhlsin_NCC === 'VA') ? window._dhlsin_NCC : dhlsinCheapest)
+    : (dhlsinVaBase > 0 && dhlsinTnlBase <= 0 ? 'VA' : 'TNL');
+  const dhlsinBase = dhlsinChosen === 'VA' ? dhlsinVaBase : dhlsinTnlBase;
+  dhlsinProviderPick = dhlsinBase > 0 ? (dhlsinChosen === 'VA' ? 'Việt An' : 'TNL') : null;
+  const dhlsinZone = dhlsinChosen === 'VA' ? dhlsinZoneVA : dhlsinZoneTNL;
+  console.log('[DHL SIN] TNL=' + dhlsinTnlBase + ' | Việt An=' + dhlsinVaBase + ' → ' + dhlsinChosen);
   const dhlsinFuel = dhlsinBase * fuelDHL / 100;
   const { amt: dhlsinDemand, perKg: dhlsinDemandPerKg } = calcDemand('DHL SIN', fuelDHL);
   const dhlsinOC = getOtherCharges('DHL SIN', roundedWeightDHL, dims, country, effectiveType, false, wt);
-  const dhlsinZoneLabel = DHLSIN_SOURCE === 'TNL' ? `Zone ${dhlsinZone || 'N/A'}`
+  const dhlsinZoneLabel = dhlsinChosen === 'TNL' ? `Zone ${dhlsinZone || 'N/A'}`
     : countryISO === 'BN' ? 'BN (đặc biệt)'
     : countryISO === 'PK' ? 'PK (đặc biệt)'
     : countryISO === 'MY' ? 'Zone 1 (MY)'
@@ -3807,9 +3880,10 @@ function calculate() {
   document.getElementById('dhl-sin-service').textContent = `SIN Express · ${countryShort}`;
   renderCarrier('dhl-sin', dhlsinBase, dhlsinFuel, fuelDHL, dhlsinDemand, dhlsinDemandPerKg, 0, vatPct,
     {zone:`DHL SIN ${dhlsinZoneLabel}`, weight:`${roundedWeightDHL} kg`, type:typeLabel}, dhlsinOC, roundedWeightDHL);
+  renderDHLSINNCCDropdown('dhl-sin', dhlsinTnlBase, dhlsinVaBase, dhlsinHasBoth);
   // Ghi chú riêng cho DHL SIN TNL: tỉ giá quy đổi của bảng giá
   const dhlsinBaseLbl = document.getElementById('dhl-sin-base-lbl');
-  if (dhlsinBaseLbl) dhlsinBaseLbl.textContent = DHLSIN_SOURCE === 'TNL' ? 'Cước cơ bản (tỉ giá 26.500vnd)' : 'Cước cơ bản';
+  if (dhlsinBaseLbl) dhlsinBaseLbl.textContent = dhlsinChosen === 'TNL' ? 'Cước cơ bản (tỉ giá 26.500vnd)' : 'Cước cơ bản';
 
   // FedEx: kiểm tra có phải dùng Freight (IPF/IEF) không
   const fedexFreightWeightThresh = parseFloat(document.getElementById('fedex-freight-weight').value) || 70;
@@ -4018,7 +4092,7 @@ function calculate() {
 // ============================================================
 // CACHE (version-based – không dùng TTL nữa)
 // ============================================================
-const CACHE_KEY     = 'multicarrier_cache_v34'; // v34: tách giá freight FedEx khỏi package, sửa lane USA
+const CACHE_KEY     = 'multicarrier_cache_v35'; // v35: DHL/UPS/DHL SIN 2027 — khối giá phải, zone QT 1–12, cột Zone DHL Tran/Import
 const CACHE_VER_KEY_OLD = 'multicarrier_version_v33';
 const CACHE_VER_KEY = 'multicarrier_version_v34';
 
@@ -4071,7 +4145,7 @@ async function fetchVersion() {
 // ============================================================
 // APPLY DATA
 // ============================================================
-function applyData(setting, cd, dhl, upsSav, upsExp, fedexIP, fedexIE, oc, upsFreightExp, demandData, dhlsin, upsSavImp, upsExpImp, upsFreightImp, fedexIPImp, fedexIEImp, dhlImp, fedexIPMDL, fedexIEMDL, fedexIPImpMDL, fedexIEImpMDL, upsSavMDL, upsExpMDL, dhlTrac) {
+function applyData(setting, cd, dhl, upsSav, upsExp, fedexIP, fedexIE, oc, upsFreightExp, demandData, dhlsin, upsSavImp, upsExpImp, upsFreightImp, fedexIPImp, fedexIEImp, dhlImp, fedexIPMDL, fedexIEMDL, fedexIPImpMDL, fedexIEImpMDL, upsSavMDL, upsExpMDL, dhlTrac, dhlsinVA) {
   dhlTracDocRates    = (dhlTrac && dhlTrac.doc)    ? dhlTrac.doc    : {};
   dhlTracNonDocRates = (dhlTrac && dhlTrac.nonDoc) ? dhlTrac.nonDoc : {};
   dhlTracMultRates   = (dhlTrac && dhlTrac.mult)   ? dhlTrac.mult   : {};
@@ -4090,6 +4164,11 @@ function applyData(setting, cd, dhl, upsSav, upsExp, fedexIP, fedexIE, oc, upsFr
     dhlsinDocRates    = dhlsin.doc    || {};
     dhlsinNonDocRates = dhlsin.nonDoc || {};
     dhlsinMultRates   = dhlsin.mult   || {};
+  }
+  if (dhlsinVA) {
+    dhlsinVaDocRates    = dhlsinVA.doc    || {};
+    dhlsinVaNonDocRates = dhlsinVA.nonDoc || {};
+    dhlsinVaMultRates   = dhlsinVA.mult   || {};
   }
   if (upsSavImp) {
     upsSaverImpDoc          = upsSavImp.doc        || {};
@@ -4230,7 +4309,7 @@ async function loadData(forceRefresh=false) {
   // ── BƯỚC 1: Load cache ngay → hiện giao diện trước ─────────
   const cachedFirst = loadCache();
   if (cachedFirst && !forceRefresh) {
-    applyData(cachedFirst.setting,cachedFirst.cd,cachedFirst.dhl,cachedFirst.upsSav,cachedFirst.upsExp,cachedFirst.fedexIP,cachedFirst.fedexIE,cachedFirst.oc,cachedFirst.upsFreightExp,cachedFirst.demandData,cachedFirst.dhlsin,cachedFirst.upsSavImp,cachedFirst.upsExpImp,cachedFirst.upsFreightImp,cachedFirst.fedexIPImp||null,cachedFirst.fedexIEImp||null,cachedFirst.dhlImp||null,cachedFirst.fedexIPMDL||null,cachedFirst.fedexIEMDL||null,cachedFirst.fedexIPImpMDL||null,cachedFirst.fedexIEImpMDL||null,cachedFirst.upsSavMDL||null,cachedFirst.upsExpMDL||null,cachedFirst.dhlTrac||null);
+    applyData(cachedFirst.setting,cachedFirst.cd,cachedFirst.dhl,cachedFirst.upsSav,cachedFirst.upsExp,cachedFirst.fedexIP,cachedFirst.fedexIE,cachedFirst.oc,cachedFirst.upsFreightExp,cachedFirst.demandData,cachedFirst.dhlsin,cachedFirst.upsSavImp,cachedFirst.upsExpImp,cachedFirst.upsFreightImp,cachedFirst.fedexIPImp||null,cachedFirst.fedexIEImp||null,cachedFirst.dhlImp||null,cachedFirst.fedexIPMDL||null,cachedFirst.fedexIEMDL||null,cachedFirst.fedexIPImpMDL||null,cachedFirst.fedexIEImpMDL||null,cachedFirst.upsSavMDL||null,cachedFirst.upsExpMDL||null,cachedFirst.dhlTrac||null,cachedFirst.dhlsinVA||null);
     calcBtn.disabled = false;
     document.getElementById('import-btn').disabled = false;
     dot.className    = 'status-dot ok';
@@ -4268,7 +4347,7 @@ async function loadData(forceRefresh=false) {
   if (!forceRefresh && cached && cachedVersion && cachedVersion === remoteVersion) {
     pbDone();
     // Nếu cache cũ chưa có dhlsin → parse lại để cập nhật
-    applyData(cached.setting,cached.cd,cached.dhl,cached.upsSav,cached.upsExp,cached.fedexIP,cached.fedexIE,cached.oc,cached.upsFreightExp,cached.demandData,cached.dhlsin||null,cached.upsSavImp,cached.upsExpImp,cached.upsFreightImp,cached.fedexIPImp||null,cached.fedexIEImp||null,cached.dhlImp||null,cached.fedexIPMDL||null,cached.fedexIEMDL||null,cached.fedexIPImpMDL||null,cached.fedexIEImpMDL||null,cached.upsSavMDL||null,cached.upsExpMDL||null,cached.dhlTrac||null);
+    applyData(cached.setting,cached.cd,cached.dhl,cached.upsSav,cached.upsExp,cached.fedexIP,cached.fedexIE,cached.oc,cached.upsFreightExp,cached.demandData,cached.dhlsin||null,cached.upsSavImp,cached.upsExpImp,cached.upsFreightImp,cached.fedexIPImp||null,cached.fedexIEImp||null,cached.dhlImp||null,cached.fedexIPMDL||null,cached.fedexIEMDL||null,cached.fedexIPImpMDL||null,cached.fedexIEImpMDL||null,cached.upsSavMDL||null,cached.upsExpMDL||null,cached.dhlTrac||null,cached.dhlsinVA||null);
     calcBtn.disabled = false;
     document.getElementById('import-btn').disabled = false;
     dot.className = 'status-dot ok';
@@ -4314,7 +4393,8 @@ async function loadData(forceRefresh=false) {
     const fedexIE = parseCostFedEx(fetched.FedEx_IE);
     const { charges: oc, demand: demandData } = parseOtherCharges(fetched.Other_Charges || []);
     const upsFreightExp = parseCostUPS(fetched.UPS_Freight_Exp || []);
-    const dhlsin  = parseCostDHLSIN((DHLSIN_SOURCE === 'TNL' ? fetched.Cost_DHLSIN_TNL : fetched.Cost_DHLSIN) || []);
+    const dhlsin  = parseCostDHLSIN(fetched.Cost_DHLSIN_TNL || []);
+    const dhlsinVA = parseCostDHLSIN(fetched.Cost_DHLSIN || []);
     const upsSavImp     = parseCostUPS(fetched.UPS_Saver_Imp   || []);
     const upsExpImp     = parseCostUPS(fetched.UPS_Exp_Imp     || []);
     const upsFreightImp = parseCostUPS(fetched.UPS_Freight_Imp || []);
@@ -4329,8 +4409,8 @@ async function loadData(forceRefresh=false) {
     const upsExpMDL     = parseCostUPS(fetched.UPS_Exp_MDL   || []);
     const dhlTrac       = parseCostDHL(fetched.Cost_DHL_TRACIMEX || []);
 
-    applyData(setting,cd,dhl,upsSav,upsExp,fedexIP,fedexIE,oc,upsFreightExp,demandData,dhlsin,upsSavImp,upsExpImp,upsFreightImp,fedexIPImp,fedexIEImp,dhlImp,fedexIPMDL,fedexIEMDL,fedexIPImpMDL,fedexIEImpMDL,upsSavMDL,upsExpMDL,dhlTrac);
-    saveCache({ setting,cd,dhl,upsSav,upsExp,fedexIP,fedexIE,oc,upsFreightExp,demandData,dhlsin,upsSavImp,upsExpImp,upsFreightImp,fedexIPImp,fedexIEImp,dhlImp,fedexIPMDL,fedexIEMDL,fedexIPImpMDL,fedexIEImpMDL,upsSavMDL,upsExpMDL,dhlTrac }, remoteVersion);
+    applyData(setting,cd,dhl,upsSav,upsExp,fedexIP,fedexIE,oc,upsFreightExp,demandData,dhlsin,upsSavImp,upsExpImp,upsFreightImp,fedexIPImp,fedexIEImp,dhlImp,fedexIPMDL,fedexIEMDL,fedexIPImpMDL,fedexIEImpMDL,upsSavMDL,upsExpMDL,dhlTrac,dhlsinVA);
+    saveCache({ setting,cd,dhl,upsSav,upsExp,fedexIP,fedexIE,oc,upsFreightExp,demandData,dhlsin,dhlsinVA,upsSavImp,upsExpImp,upsFreightImp,fedexIPImp,fedexIEImp,dhlImp,fedexIPMDL,fedexIEMDL,fedexIPImpMDL,fedexIEImpMDL,upsSavMDL,upsExpMDL,dhlTrac }, remoteVersion);
     pbShow(100);
     pbDone();
 
@@ -4545,7 +4625,7 @@ function vsvxLoadLocal(iso) {
   }
 }
 
-const VSVX_CDN = 'https://raw.githubusercontent.com/johnhonganhsales-code/vsvx-data/main/vsvx';
+const VSVX_CDN = 'https://raw.githubusercontent.com/johnhonganhsales-code/express/main/vsvx';
 
 async function fetchVsvxFromServer(iso) {
   // Fetch DHL + FedEx song song từ GitHub static files – không cold start
